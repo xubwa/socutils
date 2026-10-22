@@ -7,7 +7,8 @@ doubly ... i.e. fully occupied, its active spinors with nelecas electrons).
 '''
 import copy
 import numpy as np
-from socutils.mrcc.mkmrcc_det import MkMRCC, cas_determinants
+from socutils.mrcc import mkmrcc, mkmrcc_det
+from socutils.mrcc.mkmrcc_det import cas_determinants
 
 
 def correlated_integrals(mc, nfrozen, ncorr, mo_coeff=None):
@@ -25,7 +26,7 @@ def correlated_integrals(mc, nfrozen, ncorr, mo_coeff=None):
 
 
 def from_cas(mc, rank, nfrozen=0, ncorr=None, mo_coeff=None, orb_labels=None, target_label=None,
-             **kwargs):
+             solver='tensor', **kwargs):
     '''Mk-MRCC object of excitation rank `rank` for the active space of mc.
 
     Args:
@@ -37,6 +38,8 @@ def from_cas(mc, rank, nfrozen=0, ncorr=None, mo_coeff=None, orb_labels=None, ta
             spinors (e.g. 2 m_j) and the label sum of the model-space
             determinants (complete model space of one symmetry); None: all
             CAS determinants
+        solver : 'tensor' (mkmrcc, rank 2 or 3) or 'det' (mkmrcc_det, any
+            rank, in the determinant space; reference values)
     '''
     if mo_coeff is None:
         mo_coeff = mc.mo_coeff
@@ -50,4 +53,5 @@ def from_cas(mc, rank, nfrozen=0, ncorr=None, mo_coeff=None, orb_labels=None, ta
     nelec = ncore - nfrozen + nelecas
     h1, eri, ecore = correlated_integrals(mc, nfrozen, ncorr, mo_coeff)
     model = cas_determinants(ncorr, nelec, ncore - nfrozen, ncas, nelecas, orb_labels, target_label)
-    return MkMRCC(h1, eri, ncorr, nelec, model, rank=rank, ecore=ecore, orb_labels=orb_labels, **kwargs)
+    cls = {'tensor': mkmrcc.MkMRCC, 'det': mkmrcc_det.MkMRCC}[solver]
+    return cls(h1, eri, ncorr, nelec, model, rank=rank, ecore=ecore, orb_labels=orb_labels, **kwargs)

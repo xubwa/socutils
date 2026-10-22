@@ -42,7 +42,7 @@ def test_single_reference_zccsd():
     # a "CAS" with no active electrons: the model space is the SCF determinant alone
     mc = casci(mf, 0, 0)
     mc.ncore = mol.nelectron
-    mk = interface.from_cas(mc, rank=2, nfrozen=nfrozen, verbose=0)
+    mk = interface.from_cas(mc, rank=2, nfrozen=nfrozen, solver='det', verbose=0)
     e, _, _ = mk.kernel()
     mycc = zccsd.ZCCSD(mf, frozen=nfrozen)
     mycc.conv_tol = 1e-11
@@ -58,7 +58,7 @@ def test_full_rank_cas_is_fci():
     nmo = mf.mo_coeff.shape[1]
     nelec = mol.nelectron - nfrozen
     mc = casci(mf, 4, 2)                     # HOMO and LUMO Kramers pairs
-    mk = interface.from_cas(mc, rank=nelec, nfrozen=nfrozen, verbose=0)
+    mk = interface.from_cas(mc, rank=nelec, nfrozen=nfrozen, solver='det', verbose=0)
     e, c, _ = mk.kernel()
     full = casci(mf, nmo - nfrozen, nelec)
     efci = full.kernel()[0]
@@ -66,7 +66,7 @@ def test_full_rank_cas_is_fci():
           % (len(mk.model_dets), e, efci, e - efci))
     assert abs(e - efci) < 1e-8
     for rank in (2, 3):
-        mk = interface.from_cas(mc, rank=rank, nfrozen=nfrozen, verbose=0)
+        mk = interface.from_cas(mc, rank=rank, nfrozen=nfrozen, solver='det', verbose=0)
         e, c, _ = mk.kernel()
         print('spinor, CAS(2e,4) rank %d: E = %.10f  E - FCI = % .3e  converged %s' % (rank, e, e - efci, mk.converged))
 

@@ -204,6 +204,23 @@ class _DIIS:
         return sum(c[i + 1] * self.x[i] for i in range(n))
 
 
+def model_eig(heff, c_old, root=0):
+    '''The eigenvector of Heff followed: the root of largest overlap with
+    c_old, or the root `root` in energy order without it (right
+    eigenvectors; Heff is not Hermitian).  Phase: the largest coefficient
+    real positive; norm 1.'''
+    e, v = np.linalg.eig(heff)
+    if c_old is None:
+        k = np.argsort(e.real)[root]
+    else:
+        ov = np.abs(v.conj().T @ c_old) / np.linalg.norm(v, axis=0)
+        k = int(np.argmax(ov))
+    c = v[:, k]
+    j = int(np.argmax(np.abs(c)))
+    c = c * (abs(c[j]) / c[j]) / np.linalg.norm(c)
+    return e[k], c
+
+
 # ---------------------------------------------------------------------------
 # the solver
 
@@ -329,19 +346,7 @@ class MkMRCC(lib.StreamObject):
         return res
 
     def _model_eig(self, heff, c_old):
-        '''The eigenvector of Heff followed: the root of largest overlap
-        with the previous coefficients (biorthogonal: right eigenvectors).'''
-        e, v = np.linalg.eig(heff)
-        if c_old is None:
-            k = np.argsort(e.real)[self.root]
-        else:
-            ov = np.abs(v.conj().T @ c_old) / np.linalg.norm(v, axis=0)
-            k = int(np.argmax(ov))
-        c = v[:, k]
-        # phase: the largest coefficient real positive; norm 1
-        j = int(np.argmax(np.abs(c)))
-        c = c * (abs(c[j]) / c[j]) / np.linalg.norm(c)
-        return e[k], c
+        return model_eig(heff, c_old, self.root)
 
     def kernel(self, t0=None, ci0=None):
         '''ci0: a model-space vector; the model-space CI root of largest overlap
