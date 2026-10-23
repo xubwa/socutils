@@ -14,7 +14,7 @@ indices annihilated and the lower ones created: t^{ij}_{ab} a+_a a+_b a_j a_i,
 f^{p}_{q} a+_q a_p, 1/4 v^{pq}_{rs} a+_r a+_s a_q a_p; gamma1^{p}_{q} = <a+_p a_q>,
 lambda2^{pq}_{rs} the cumulant of <a+_p a+_q a_s a_r>.
 
-python generate.py M OUTFILE       (needs wickd on the path: ~/apps/wickd-py)
+python generate.py M OUTFILE [RANK]   (RANK 2: T to doubles, 3: to triples; wickd: ~/apps/wickd-py)
 '''
 import sys, time
 sys.path.insert(0, '/home/xwang405/apps/wickd-py')
@@ -22,6 +22,7 @@ import wickd as w
 
 m = int(sys.argv[1])
 out = sys.argv[2]
+rank = int(sys.argv[3]) if len(sys.argv) > 3 else 2
 t0 = time.time()
 w.reset_space()
 w.add_space('c', 'fermion', 'occupied', list('ijklmn'))
@@ -30,12 +31,17 @@ w.add_space('v', 'fermion', 'unoccupied', list('abcdefgh'))
 wt = w.WickTheorem()
 
 H = w.utils.gen_op('f', 1, 'cav', 'cav') + w.utils.gen_op('v', 2, 'cav', 'cav')
-ex1 = ['a+ c', 'v+ c', 'v+ a']
-ex2 = ['a+ a+ c c', 'a+ a+ a c', 'v+ a+ c c', 'v+ a+ a c', 'v+ a+ a a',
-       'v+ v+ c c', 'v+ v+ a c', 'v+ v+ a a']
-T = w.op('t', ex1 + ex2)
+import itertools
+blocks = []
+for k in range(1, rank + 1):
+    for up in itertools.combinations_with_replacement('va', k):
+        for lo in itertools.combinations_with_replacement('ca', k):
+            if set(up) == {'a'} and set(lo) == {'a'}:
+                continue
+            blocks.append(' '.join([x + '+' for x in up] + list(lo)))
+T = w.op('t', blocks)
 Hbar = w.bch_series(H, T, m)
-expr = wt.contract(Hbar, 0, 4)
+expr = wt.contract(Hbar, 0, 2 * rank)
 eqs = expr.to_manybody_equations('r')
 print('contracted to commutator order %d in %.0f s; blocks: %s' % (m, time.time() - t0, sorted(eqs)), flush=True)
 

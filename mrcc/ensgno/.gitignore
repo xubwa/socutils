@@ -1,1 +1,4 @@
-eqs_m*.py
+eqs_*.py
+terms_*.tsv
+gen*.out
+*.out

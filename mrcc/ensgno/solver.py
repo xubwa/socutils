@@ -30,9 +30,13 @@ class Blocks:
     def __init__(self, full, slices):
         self.full = full
         self.slices = slices
+        self._cache = {}
 
     def __getitem__(self, key):
-        return self.full[np.ix_(*[self.slices[c] for c in key])]
+        x = self._cache.get(key)
+        if x is None:
+            x = self._cache[key] = np.ascontiguousarray(self.full[np.ix_(*[self.slices[c] for c in key])])
+        return x
 
 
 def active_rdms(vecs, weights, nact, nelec, kmax):
@@ -225,7 +229,28 @@ class EnsembleGNO:
         h1 = r1 - np.einsum('pqrs,pr->qs', r2, g1)
         return const, h1, r2
 
-    def cas_energies(self, t, nroots=None):
+    def cas_energies(self, t, labels=None):
+        '''Eigenvalues (sorted) and right eigenvectors of H_eff in the CAS; with `labels` (one
+        symmetry label per active determinant, conserved by H_eff) block by block, so that
+        degenerate roots of different symmetry are not mixed.'''
+        H, dets = self.cas_hamiltonian(t)
+        if labels is None:
+            w, v = np.linalg.eig(H)
+        else:
+            labels = np.asarray(labels)
+            w = np.zeros(len(dets), dtype=complex)
+            v = np.zeros((len(dets), len(dets)), dtype=complex)
+            off = 0
+            for lab in np.unique(labels):
+                sel = np.nonzero(labels == lab)[0]
+                wl, vl = np.linalg.eig(H[np.ix_(sel, sel)])
+                w[off:off + len(sel)] = wl
+                v[sel, off:off + len(sel)] = vl
+                off += len(sel)
+        order = np.argsort(w.real)
+        return w[order], v[:, order], dets
+
+    def cas_hamiltonian(self, t):
         const, h1, h2 = self.heff(t)
         dets = active_dets(self.nact, self.nelecas)
         idx = {int(d): i for i, d in enumerate(dets)}
@@ -247,6 +272,4 @@ class EnsembleGNO:
                         continue
                     new, s = _apply_string(np.array([d], dtype=np.int64), [r_, s_], [qq, p])
                     H[idx[int(new[0])], j] += 0.25 * h2[p, qq, r_, s_] * s[0]
-        w, v = np.linalg.eig(H)
-        order = np.argsort(w.real)
-        return w[order], v[:, order], dets
+        return H, dets
