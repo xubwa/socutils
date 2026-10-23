@@ -6,6 +6,9 @@ determinant-space one (socutils.mrcc.mkmrcc_det) of the same rank:
   * one reference: rank 2 == GCCSD, rank 3 == brute-force CCSDT
   * H4 CAS(2,2) M_s = 0, closed- and open-shell roots, ranks 2 and 3
   * spinor X2C H2O, CAS(2e, 4 spinors), ranks 2 and 3
+  * Heff: heff_direct == the residual form for nearby references (random
+    amplitudes); H4 CAS(4,4) M_s = 0, references up to four-fold apart,
+    rank 2 == mkmrcc_det
 
     python mrcc/test/test_mkmrcc_tensor.py   (SOCUTILS_ENV selects the checkout under test)
 '''
@@ -127,8 +130,62 @@ def test_spinor_cas():
         assert mt.converged and abs(et - ed) < 1e-8
 
 
+def test_heff_direct():
+    '''heff_direct against the residual form of Heff, random amplitudes.'''
+    from socutils.mrcc.mkmrcc import _residuals
+    mol, mf = h4()
+    h1, eri, ecore, eps, lab = spinorb_integrals(mf)
+    norb, nelec = h1.shape[0], mol.nelectron
+    model = cas_determinants(norb, nelec, ncore=2, ncas=4, nelecas=2)
+    rng = np.random.default_rng(7)
+    for rank in (2, 3):
+        mk = mkmrcc.MkMRCC(h1, eri, norb, nelec, model, rank=rank, verbose=0)
+        t = []
+        for ref in mk.refs:
+            tm = ref.zeros(rank)
+            for k in range(1, rank + 1):
+                x = rng.normal(size=tm[k].shape) + 1j * rng.normal(size=tm[k].shape)
+                # antisymmetrize over the holes and over the particles
+                y = 0
+                for po in itertools.permutations(range(k)):
+                    for pv in itertools.permutations(range(k)):
+                        y = y + mkmrcc._parity(po) * mkmrcc._parity(pv) * x.transpose(list(po) + [k + q for q in pv])
+                tm[k] = 0.05 * np.where(ref.mask[k], y, 0)
+            t.append(tm)
+        res = [_residuals(mk.refs[mu].eris, t[mu], rank) for mu in range(len(mk.refs))]
+        h = mk.heff(t, res)
+        err = 0.0
+        for mu in range(len(mk.refs)):
+            for nu in range(len(mk.refs)):
+                if mu != nu:
+                    err = max(err, abs(mk.heff_direct(mu, nu, t[nu]) - h[mu, nu]))
+        print('rank %d: Heff direct vs residual form, random amplitudes: max error %.2e (max |Heff| %.2e)'
+              % (rank, err, np.abs(h - np.diag(np.diag(h))).max()))
+        assert err < 1e-12
+
+
+def test_distant_references():
+    '''H4 CAS(4,4) M_s = 0: references up to four-fold apart, Heff partly
+    from heff_direct; rank 2 against the determinant-space solver.'''
+    mol, mf = h4()
+    h1, eri, ecore, eps, lab = spinorb_integrals(mf)
+    norb, nelec = h1.shape[0], mol.nelectron
+    model = cas_determinants(norb, nelec, ncore=0, ncas=8, nelecas=4, orb_labels=lab, target_label=0)
+    kw = dict(rank=2, ecore=ecore, orb_labels=lab, verbose=0)
+    mt = mkmrcc.MkMRCC(h1, eri, norb, nelec, model, **kw)
+    kmax = max(k for k, idx, s in mt._exc.values())
+    et = mt.kernel()[0]
+    md = mkmrcc_det.MkMRCC(h1, eri, norb, nelec, model, **kw)
+    ed = md.kernel()[0]
+    print('H4 CAS(4,4) M_s=0 (%d references, up to %d-fold apart) rank 2: tensor %.10f  det %.10f  '
+          'diff %.2e  conv %s %s' % (len(model), kmax, et, ed, et - ed, mt.converged, md.converged))
+    assert kmax > 2 and mt.converged and abs(et - ed) < 1e-8
+
+
 if __name__ == '__main__':
     test_operator_algebra()
     test_single_reference()
     test_h4()
     test_spinor_cas()
+    test_heff_direct()
+    test_distant_references()

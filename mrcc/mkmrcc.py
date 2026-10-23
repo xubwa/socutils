@@ -28,20 +28,25 @@
 #     e^{-T_mu} e^{T_nu} |mu> = e^{D} |mu>, D = T_nu(common) - T_mu;
 #   * Heff_{mu nu} = <mu| e^{T_nu} Hbar_nu |nu> = <mu| e^{T_nu} sum_r Rhat_r |nu>,
 #     with Rhat_r the operator of the backend residual <p|Hbar_nu|nu> of rank r
-#     (r = 0: the energy).  This needs the residuals up to the excitation rank
-#     of mu relative to nu, which must therefore not exceed n.
+#     (r = 0: the energy), when mu is at most an n-fold excitation of nu.
+#     Heff is not truncated: for references further apart it is evaluated
+#     directly, Heff_{mu nu} = sum_p <mu|H|p> <p|e^{T_nu}|nu> over mu and its
+#     single and double excitations p (Slater-Condon), with the coefficients
+#     of e^{T_nu}|nu> summed element by element over the set partitions of
+#     the excitation (heff_direct).
 #
 # Internal amplitudes (target in the model space) and, with orbital labels,
 # amplitudes that change the symmetry are held at zero.  The tensors are full
 # (no packing): a reference implementation, validated against mkmrcc_det.
 #
 
+import functools
 import itertools
 import types
 import numpy as np
 from pyscf import lib
 from pyscf.lib import logger
-from socutils.mrcc.mkmrcc_det import _apply_string, _occ, _DIIS, model_eig
+from socutils.mrcc.mkmrcc_det import _apply_string, _occ, _popcount, _DIIS, model_eig
 
 
 # ---------------------------------------------------------------------------
@@ -217,10 +222,92 @@ def _map(src, dst_occ, dst_vir):
 
 
 # ---------------------------------------------------------------------------
+# coefficients of e^T |nu> one determinant at a time (Heff of distant references)
+
+def _sign_strings(dets, holes, parts):
+    '''a+_{A_1} .. a+_{A_r} a_{I_r} .. a_{I_1} |det> = s |new>, row by row
+    (holes, parts: (N, r) arrays of spinor labels).  Returns (new, s).'''
+    d = np.array(dets, dtype=np.int64)
+    s = np.ones(len(d), dtype=np.int64)
+    one = np.int64(1)
+    for col in range(holes.shape[1]):
+        h = holes[:, col]
+        s *= 1 - 2 * (_popcount(d & ((one << h) - 1)) & 1)
+        d &= ~(one << h)
+    for col in range(parts.shape[1] - 1, -1, -1):
+        p = parts[:, col]
+        s *= 1 - 2 * (_popcount(d & ((one << p) - 1)) & 1)
+        d |= one << p
+    return d, s
+
+
+def _bits(x, r, norb):
+    '''The r set bits of each mask in x, increasing: an (N, r) array.'''
+    out = np.zeros((len(x), r), dtype=np.int64)
+    cnt = np.zeros(len(x), dtype=np.int64)
+    for p in range(norb):
+        has = ((x >> p) & 1).astype(bool)
+        out[has, cnt[has]] = p
+        cnt[has] += 1
+    return out
+
+
+@functools.lru_cache(maxsize=None)
+def _exp_patterns(r, n):
+    '''The terms of the rank-r coefficient of exp(T_1 + .. + T_n): a set
+    partition of the r hole positions into blocks of size <= n, a matching
+    partition of the particle positions, each block one amplitude.  Returns
+    [(sign, ((hole positions, particle positions), ...)), ...].'''
+    def partitions(items):
+        if not items:
+            yield []
+            return
+        first, rest = items[0], items[1:]
+        for size in range(min(n, len(items))):
+            for comb in itertools.combinations(rest, size):
+                left = [x for x in rest if x not in comb]
+                for p in partitions(left):
+                    yield [(first,) + comb] + p
+
+    def assign(sizes, avail):
+        if not sizes:
+            yield []
+            return
+        for comb in itertools.combinations(avail, sizes[0]):
+            left = [x for x in avail if x not in comb]
+            for p in assign(sizes[1:], left):
+                yield [comb] + p
+
+    out = []
+    for hb in partitions(list(range(r))):
+        for pb in assign([len(b) for b in hb], list(range(r))):
+            sign = _parity([x for b in hb for x in b]) * _parity([x for b in pb for x in b])
+            out.append((sign, tuple(zip(hb, pb))))
+    return out
+
+
+def _exp_elements(t, iloc, aloc, n):
+    '''The coefficients C_r[I, A] of e^T for the rows of iloc / aloc
+    ((N, r) local hole / particle indices, each row increasing).'''
+    r = iloc.shape[1]
+    if r == 0:
+        return np.ones(len(iloc), dtype=complex)
+    acc = np.zeros(len(iloc), dtype=complex)
+    for sign, blocks in _exp_patterns(r, n):
+        term = sign
+        for hb, pb in blocks:
+            term = term * t[len(hb)][tuple(iloc[:, h] for h in hb) + tuple(aloc[:, p] for p in pb)]
+        acc += term
+    return acc
+
+
+# ---------------------------------------------------------------------------
 # the solver
 
 class MkMRCC(lib.StreamObject):
-    '''Mk-MRCC with amplitude tensors, excitation rank 2 (SD) or 3 (SDT).
+    '''Mk-MRCC with amplitude tensors, excitation rank 2 (SD) or 3 (SDT);
+    any complete model space (Heff between references further apart than
+    the rank from heff_direct).
     Same arguments and attributes as mkmrcc_det.MkMRCC; t is a list (one per
     reference) of [None, t1, t2, ...] in the local orbital order of the
     reference (its occupied, then its virtual correlated spinors).'''
@@ -245,6 +332,8 @@ class MkMRCC(lib.StreamObject):
         h1 = np.asarray(h1e, dtype=complex)
         eri = np.asarray(eri, dtype=complex)
         g = eri.transpose(0, 2, 1, 3) - eri.transpose(0, 2, 3, 1)      # <pq||rs>
+        self._h1 = h1
+        self._g = g
         self.refs = [_Reference(m, norb, h1, g, rank, self.model_dets, orb_labels)
                      for m in self.model_dets]
         M = len(self.refs)
@@ -257,10 +346,6 @@ class MkMRCC(lib.StreamObject):
                 holes = [p for p in rn.occ if p not in rm.occ]
                 parts = [p for p in rm.occ if p not in rn.occ]
                 k = len(holes)
-                if k > rank:
-                    raise NotImplementedError(
-                        'references %d and %d differ by a rank-%d excitation, above the '
-                        'cluster rank %d (Heff needs <p|Hbar|nu> of that rank)' % (mu, nu, k, rank))
                 new, s = _apply_string(np.array([rn.det], dtype=np.int64), holes, parts[::-1])
                 assert int(new[0]) == rm.det
                 idx = tuple(rn.occ.index(p) for p in holes) + tuple(rn.vir.index(p) for p in parts)
@@ -294,6 +379,9 @@ class MkMRCC(lib.StreamObject):
                 if mu == nu:
                     continue
                 k, idx, s = self._exc[mu, nu]
+                if k > self.rank:
+                    h[mu, nu] = self.heff_direct(mu, nu, t[nu])
+                    continue
                 if C is None:
                     C = exp_components(t[nu], self.rank)
                 w = 0
@@ -302,6 +390,45 @@ class MkMRCC(lib.StreamObject):
                     w = w + wedge(C[k - r], k - r, rr, r)
                 h[mu, nu] = s * w[idx]
         return h
+
+    def heff_direct(self, mu, nu, t_nu):
+        '''Heff[mu, nu] = sum_p <mu|H|p> <p|e^{T_nu}|nu>, p = mu and its single
+        and double excitations (any distance between mu and nu).'''
+        rm, rn = self.refs[mu], self.refs[nu]
+        occ, vir = np.array(rm.occ), np.array(rm.vir)
+        f = self._h1 + sum(self._g[:, m, :, m] for m in rm.occ)
+        groups = [(np.zeros((1, 0), dtype=np.int64), np.zeros((1, 0), dtype=np.int64),
+                   np.array([rm.e_ref]))]
+        J, B = np.meshgrid(occ, vir, indexing='ij')
+        groups.append((J.reshape(-1, 1), B.reshape(-1, 1), f[J, B].ravel()))
+        oi, oj = np.triu_indices(len(occ), 1)
+        vi, vj = np.triu_indices(len(vir), 1)
+        J = np.repeat(np.stack([occ[oi], occ[oj]], 1), len(vi), axis=0)
+        B = np.tile(np.stack([vir[vi], vir[vj]], 1), (len(oi), 1))
+        groups.append((J, B, self._g[J[:, 0], J[:, 1], B[:, 0], B[:, 1]]))
+        loc_o = np.full(self.norb, -1, dtype=np.int64)
+        loc_o[rn.occ] = np.arange(rn.nocc)
+        loc_v = np.full(self.norb, -1, dtype=np.int64)
+        loc_v[rn.vir] = np.arange(rn.nvir)
+        nu_det = np.int64(rn.det)
+        out = 0
+        for holes, parts, val in groups:
+            # <mu|H|p> for |p> = s X |mu>  (X = a+_b a+_c a_k a_j)
+            p, s_mu = _sign_strings(np.full(len(val), rm.det, dtype=np.int64), holes, parts)
+            hmp = s_mu * val
+            # <p|e^{T_nu}|nu>, p as an excitation of nu
+            hx = nu_det & ~p
+            px = p & ~nu_det
+            rk = _popcount(hx)
+            for r in np.unique(rk):
+                sel = np.nonzero(rk == r)[0]
+                I = _bits(hx[sel], r, self.norb)
+                A = _bits(px[sel], r, self.norb)
+                new, s_nu = _sign_strings(np.full(len(sel), nu_det), I, A)
+                assert np.all(new == p[sel])
+                c = s_nu * _exp_elements(t_nu, loc_o[I], loc_v[A], self.rank)
+                out = out + np.dot(hmp[sel], c)
+        return out
 
     def residuals(self, t, c, heff, res):
         '''R^mu_k for all references and ranks, masked to the free amplitudes.'''
