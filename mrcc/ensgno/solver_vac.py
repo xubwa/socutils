@@ -158,7 +158,10 @@ class EnsembleVac:
                         continue
                     self.tkeys.append(''.join(sorted(lo, key=ORDER.get)) + ''.join(sorted(up, key=ORDER.get)))
         self.shapes = {k: tuple(len(sl[x]) for x in k) for k in self.tkeys}
-        self.rdm = {'Gamma%d' % j: Blocks(self.Gam[j], {'a': np.arange(nact)}) for j in range(1, len(self.Gam))}
+        # Gamma_1, Gamma_2 always (zero beyond the number of active electrons): the folded
+        # equations refer to both
+        self.rdm = {'Gamma%d' % j: Blocks(self.Gam[j] if j < len(self.Gam) else np.zeros((nact,) * (2 * j), dtype=complex),
+                                          {'a': np.arange(nact)}) for j in range(1, 3)}
 
     # ---- residual: vacuum components -> components in the generalized normal order
 
@@ -279,7 +282,8 @@ class EnsembleVac:
             out[k] = x
         return out
 
-    def kernel(self, t=None, conv_tol=1e-9, max_cycle=200, verbose=True):
+    def kernel(self, t=None, conv_tol=1e-9, max_cycle=200, verbose=True, callback=None):
+        '''callback(cycle, t, max|r|) after every cycle (checkpoints, monitoring).'''
         t = {k: np.zeros(self.shapes[k], dtype=complex) for k in self.tkeys} if t is None else t
         d = self.denominators()
         pack = lambda x: np.concatenate([x[k].ravel() for k in self.tkeys])
@@ -297,6 +301,8 @@ class EnsembleVac:
             rmax = np.abs(pack(r)).max()
             if verbose:
                 print('cycle %3d  max|r| %.3e' % (it + 1, rmax), flush=True)
+            if callback is not None:
+                callback(it + 1, t, rmax)
             if rmax < conv_tol:
                 self.converged = True
                 break

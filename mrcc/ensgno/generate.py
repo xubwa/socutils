@@ -29,6 +29,7 @@ w.add_space('c', 'fermion', 'occupied', list('ijklmn'))
 w.add_space('a', 'fermion', 'general', list('uvwxyzst'))
 w.add_space('v', 'fermion', 'unoccupied', list('abcdefgh'))
 wt = w.WickTheorem()
+wt.set_single_threaded(True)
 
 H = w.utils.gen_op('f', 1, 'cav', 'cav') + w.utils.gen_op('v', 2, 'cav', 'cav')
 import itertools
@@ -61,7 +62,7 @@ names = set()
 def emit(fn, keys):
     lines.append('def %s(f, v, t, rdm):' % fn)
     lines.append('    gamma1, eta1 = rdm.get("gamma1"), rdm.get("eta1")')
-    lines.append('    lambda2, lambda3, lambda4 = rdm.get("lambda2"), rdm.get("lambda3"), rdm.get("lambda4")')
+    lines.append("    " + ", ".join("lambda%d" % k for k in range(2, 7)) + " = " + ", ".join("rdm.get(\"lambda%d\")" % k for k in range(2, 7)))
     lines.append('    r = {}')
     for key in keys:
         for eq in eqs[key]:
