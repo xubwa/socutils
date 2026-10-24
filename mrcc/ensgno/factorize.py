@@ -60,6 +60,62 @@ def canonical(ops, out):
     return (cops, cout), back
 
 
+EXHAUSTIVE = False     # True: per-term exhaustive order (fewest operations); measured slower
+                       # on O2 DZ (3,2) than the greedy choice, which shares more intermediates
+
+
+def _greedy_pair(ops, out, space, dims):
+    '''Prefer pairs that share an index; among them the fewest operations (product of the
+    dimensions of all their indices), then the smallest result; an outer product only when
+    nothing else is left.'''
+    best = None
+    for i in range(len(ops)):
+        for j in range(i + 1, len(ops)):
+            si, sj = ops[i][1], ops[j][1]
+            rest = ''.join(s for k, (_, s) in enumerate(ops) if k not in (i, j)) + out
+            union = set(si) | set(sj)
+            flops = 1
+            for c in union:
+                flops *= dims[space[c]]
+            size = 1
+            for c in union:
+                if c in rest:
+                    size *= dims[space[c]]
+            score = (0 if set(si) & set(sj) else 1, flops, size)
+            if best is None or score < best[0]:
+                best = (score, i, j)
+    return best[1], best[2]
+
+
+def _best_sequence(subs, out, space, dims):
+    '''Pairwise contraction sequence [(i, j), ...] (indices into the current operand list, the
+    contracted pair replaced by its result at the end) with the fewest operations.'''
+    def size(idx):
+        n = 1
+        for c in idx:
+            n *= dims[space[c]]
+        return n
+    best = [None]
+    def rec(cur, seq, flops, peak):
+        if best[0] is not None and flops > best[0][0]:
+            return
+        if len(cur) <= 2:
+            last = size(set(cur[0]) | set(cur[1])) if len(cur) == 2 else 0
+            key = (flops + last, peak)
+            if best[0] is None or key < best[0][:2]:
+                best[0] = (flops + last, peak, list(seq))
+            return
+        for i in range(len(cur)):
+            for j in range(i + 1, len(cur)):
+                rest = ''.join(x for k, x in enumerate(cur) if k not in (i, j)) + out
+                union = set(cur[i]) | set(cur[j])
+                kept = ''.join(sorted(c for c in union if c in rest))
+                nxt = [x for k, x in enumerate(cur) if k not in (i, j)] + [kept]
+                rec(nxt, seq + [(i, j)], flops + size(union), max(peak, size(kept)))
+    rec(list(subs), [], 0, 0)
+    return best[0][2]
+
+
 def factorize(funcs, dims):
     inter = {}            # canon key -> (name, canon ops, canon out, space string)
     lines = {}            # function -> accumulations
@@ -72,12 +128,15 @@ def factorize(funcs, dims):
                     space[c] = sp
             # operands: (key, subs); key of a raw tensor is name["block"]
             ops = [('%s["%s"]' % (n, b), s) for n, b, s in ins]
+            # the order of the pairwise contractions: exhaustive over all sequences (at most a
+            # few dozen for the 3- and 4-operand terms), fewest total operations, then the
+            # smallest largest intermediate
+            plan = _best_sequence([s_ for _, s_ in ops], out, space, dims) if (EXHAUSTIVE and len(ops) > 2) else None
             while len(ops) > 2:
-                shapes = [np.empty([dims[space[c]] for c in s], dtype=np.int8) for _, s in ops]
-                expr = ','.join(s for _, s in ops) + '->' + out
-                path = np.einsum_path(expr, *shapes, optimize='greedy')[0]
-                step = sorted(path[1])
-                i, j = (step[0], step[1]) if len(step) >= 2 else (0, 1)
+                if plan is not None:
+                    i, j = plan.pop(0)
+                else:
+                    i, j = _greedy_pair(ops, out, space, dims)
                 rest = ''.join(s for k, (_, s) in enumerate(ops) if k not in (i, j)) + out
                 pair_idx = set(ops[i][1]) | set(ops[j][1])
                 kept = ''.join(sorted(c for c in pair_idx if c in rest))
@@ -100,6 +159,35 @@ def factorize(funcs, dims):
     return inter, lines
 
 
+def _group(acc):
+    '''Sum before contracting: final contractions that share one operand (and the target block,
+    output order and index pattern) are merged into one contraction of that operand with the
+    weighted sum of the others; single-operand terms with the same target and pattern are
+    summed.  Yields (kind, lhs, out, fixed operand, varying subs, [(key, coeff)]).'''
+    entries = [(lhs, cops, out, c) for (lhs, cops, out), c in acc.items() if c != 0]
+    singles = collections.defaultdict(list)
+    pairs = []
+    for lhs, cops, out, c in entries:
+        if len(cops) == 1:
+            singles[(lhs, out, cops[0][1])].append((cops[0][0], c))
+        else:
+            pairs.append((lhs, cops, out, c))
+    gkey = lambda e, i: (e[0], e[2], e[1][i], e[1][1 - i][1])
+    cnt = collections.Counter()
+    for e in pairs:
+        cnt[gkey(e, 0)] += 1
+        cnt[gkey(e, 1)] += 1
+    groups = collections.defaultdict(list)
+    for e in pairs:
+        k0, k1 = gkey(e, 0), gkey(e, 1)
+        k, i = (k0, 0) if cnt[k0] >= cnt[k1] else (k1, 1)
+        groups[k].append((e[1][1 - i][0], e[3]))
+    for (lhs, out, subs), members in singles.items():
+        yield 1, lhs, out, None, subs, members
+    for (lhs, out, fixed, var_subs), members in groups.items():
+        yield 2, lhs, out, fixed, var_subs, members
+
+
 def emit(inter, lines, tensors):
     out = ['# factorized by mrcc/ensgno/factorize.py; do not edit', 'import numpy as np', '',
            'TENSORS = %r' % tensors, '']
@@ -111,9 +199,12 @@ def emit(inter, lines, tensors):
     out.append('''
 
 class _Lazy(dict):
-    def __init__(self, env):
+    # intermediates computed on first use and released after their last use (reference
+    # counts of the function, USES_*)
+    def __init__(self, env, uses):
         super().__init__()
         self.env = env
+        self.left = dict(uses)
     def get_operand(self, key):
         if key.startswith('I'):
             return self[key]
@@ -122,23 +213,53 @@ class _Lazy(dict):
         expr, ops = INTER[key]
         val = np.einsum(expr, *[self.get_operand(k) for k in ops], optimize=True)
         self[key] = val
+        self.release([k for k in ops if k.startswith('I')])
         return val
+    def release(self, keys):
+        for k in keys:
+            self.left[k] -= 1
+            if self.left[k] == 0:
+                self.pop(k, None)
 
 ''')
+    deps = {name: [k for k, _ in cops if k.startswith('I')] for name, cops, _, _ in inter.values()}
     for fn, acc in lines.items():
+        groups = list(_group(acc))
+        uses = collections.Counter()
+        need = set()
+        for kind, lhs, outsubs, fixed, var_subs, members in groups:
+            for k in ([fixed[0]] if fixed else []) + [k for k, _ in members]:
+                if k.startswith('I'):
+                    uses[k] += 1
+                    need.add(k)
+        stack = list(need)
+        while stack:                      # intermediates needed through dependencies
+            k = stack.pop()
+            for d in deps[k]:
+                uses[d] += 1
+                if d not in need:
+                    need.add(d)
+                    stack.append(d)
+        out.append('USES_%s = %r' % (fn, dict(uses)))
         out.append('def %s(f, v, t, rdm):' % fn)
         out.append('    env = dict(f=f, v=v, t=t, gamma1=rdm.get("gamma1"), eta1=rdm.get("eta1"),')
         out.append('               lambda2=rdm.get("lambda2"), lambda3=rdm.get("lambda3"), lambda4=rdm.get("lambda4"),')
         out.append('               lambda5=rdm.get("lambda5"), Gamma1=rdm.get("Gamma1"), Gamma2=rdm.get("Gamma2"),')
         out.append('               Gamma3=rdm.get("Gamma3"))')
-        out.append('    X = _Lazy(env)')
+        out.append('    X = _Lazy(env, USES_%s)' % fn)
         out.append('    r = {}')
-        for (lhs, cops, outsubs), coeff in acc.items():
-            if coeff == 0:
-                continue
-            expr = ','.join(s for _, s in cops) + '->' + outsubs
-            args = ', '.join(('X[%r]' % k) if k.startswith('I') else ('X.get_operand(%r)' % k) for k, _ in cops)
-            out.append('    r[%r] = r.get(%r, 0) + %.12g * np.einsum(%r, %s, optimize=True)' % (lhs, lhs, coeff, expr, args))
+        for kind, lhs, outsubs, fixed, var_subs, members in groups:
+            arg = lambda k: ('X[%r]' % k) if k.startswith('I') else ('X.get_operand(%r)' % k)
+            used = [k for k in ([fixed[0]] if fixed else []) + [k for k, _ in members] if k.startswith('I')]
+            ssum = ' + '.join('%r * %s' % (c, arg(k)) for k, c in members)
+            if kind == 1:
+                out.append('    r[%r] = r.get(%r, 0) + np.einsum(%r, %s)' % (lhs, lhs, var_subs + '->' + outsubs, ssum))
+            else:
+                expr = fixed[1] + ',' + var_subs + '->' + outsubs
+                out.append('    r[%r] = r.get(%r, 0) + np.einsum(%r, %s, %s, optimize=True)'
+                           % (lhs, lhs, expr, arg(fixed[0]), ssum if len(members) == 1 else '(' + ssum + ')'))
+            if used:
+                out.append('    X.release(%r)' % used)
         out.append('    return r')
         out.append('')
     return '\n'.join(out) + '\n'
