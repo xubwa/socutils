@@ -23,9 +23,7 @@ from fractions import Fraction
 
 sys.path.insert(0, '/home/xwang405/apps/wickd-py')
 
-M = int(sys.argv[1]); RANK = int(sys.argv[2]); OUT = sys.argv[3]
-NPROC = int(sys.argv[4]) if len(sys.argv) > 4 else 1
-J = int(sys.argv[5]) if len(sys.argv) > 5 else 2
+RANK, J = 2, 2       # set from the command line below (the workers are forked and inherit them)
 
 
 def blocks(rank):
@@ -101,6 +99,9 @@ def work(seq):
 
 
 if __name__ == '__main__':
+    M = int(sys.argv[1]); RANK = int(sys.argv[2]); OUT = sys.argv[3]
+    NPROC = int(sys.argv[4]) if len(sys.argv) > 4 else 1
+    J = int(sys.argv[5]) if len(sys.argv) > 5 else 2
     t0 = time.time()
     nb = len(blocks(RANK))
     seqs = [()] + [s for m in range(1, M + 1) for s in itertools.product(range(nb), repeat=m)]

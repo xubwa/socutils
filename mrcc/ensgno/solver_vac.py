@@ -238,8 +238,13 @@ class EnsembleVac:
                 out[key2] = out[key2] + sign / factorial(j) ** 2 * np.einsum(expr, t[key], self.kappa[j])
         return out
 
+    def _extra(self, tv):
+        '''Further tensors of the equation modules (none here; see solver_pt2.py).'''
+        return {}
+
     def residual(self, t):
-        rv = self.eqs.residual(self.f, self.v, self.to_vacuum(t), self.rdm)
+        tv = self.to_vacuum(t)
+        rv = self.eqs.residual(self.f, self.v, tv, self.rdm, **self._extra(tv))
         if getattr(self.eqs, 'TENSORS', None) and 'Gamma1' in self.eqs.TENSORS:     # folded
             return {k: np.zeros(self.shapes[k], dtype=complex) + rv.get('r' + k, 0) for k in self.tkeys}
         return {k: self._convert(rv, k) for k in self.tkeys}
@@ -312,7 +317,8 @@ class EnsembleVac:
         return t
 
     def cas_hamiltonian(self, t):
-        r = self.eqs.heff(self.f, self.v, self.to_vacuum(t), self.rdm)
+        tv = self.to_vacuum(t)
+        r = self.eqs.heff(self.f, self.v, tv, self.rdm, **self._extra(tv))
         na = self.nact
         const = self.E_vac + complex(np.sum(r.get('r', 0)))
         h1 = (np.zeros((na, na), dtype=complex) + r.get('raa', 0)).T

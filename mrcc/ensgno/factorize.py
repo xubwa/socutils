@@ -62,10 +62,15 @@ def canonical(ops, out):
 
 EXHAUSTIVE = False     # True: per-term exhaustive order (fewest operations); measured slower
                        # on O2 DZ (3,2) than the greedy choice, which shares more intermediates
+SHARE_MAX = 1e9        # bytes (complex128 at the dimensions given): larger intermediates are not
+                       # shared between terms but computed for their one use and released, so that
+                       # they are never alive together (O2 DZ (3,3): 2.8 TB of shared ones otherwise)
 
 
-def _greedy_pair(ops, out, space, dims):
-    '''Prefer pairs that share an index; among them the fewest operations (product of the
+def _greedy_pair(ops, out, space, dims, limit):
+    '''Prefer results no larger than `limit` (the largest raw operand or the result of the
+    term: the (3,3) terms otherwise build 8- and 10-index intermediates of 35 - 60 GB on O2 DZ),
+    then pairs that share an index; among them the fewest operations (product of the
     dimensions of all their indices), then the smallest result; an outer product only when
     nothing else is left.'''
     best = None
@@ -81,15 +86,29 @@ def _greedy_pair(ops, out, space, dims):
             for c in union:
                 if c in rest:
                     size *= dims[space[c]]
-            score = (0 if set(si) & set(sj) else 1, flops, size)
+            score = (size > limit, 0 if set(si) & set(sj) else 1, flops, size)
             if best is None or score < best[0]:
                 best = (score, i, j)
     return best[1], best[2]
 
 
-def _best_sequence(subs, out, space, dims):
+def _greedy_sequence(ops, out, space, dims, limit):
+    '''The greedy pairwise sequence of _greedy_pair and the size of its largest intermediate.'''
+    cur, seq, peak = [s for _, s in ops], [], 0
+    while len(cur) > 2:
+        i, j = _greedy_pair([(None, x) for x in cur], out, space, dims, limit)
+        rest = ''.join(x for k, x in enumerate(cur) if k not in (i, j)) + out
+        kept = ''.join(sorted(c for c in set(cur[i]) | set(cur[j]) if c in rest))
+        peak = max(peak, int(np.prod([dims[space[c]] for c in kept])))
+        cur = [x for k, x in enumerate(cur) if k not in (i, j)] + [kept]
+        seq.append((i, j))
+    return seq, peak
+
+
+def _best_sequence(subs, out, space, dims, peak_first=False):
     '''Pairwise contraction sequence [(i, j), ...] (indices into the current operand list, the
-    contracted pair replaced by its result at the end) with the fewest operations.'''
+    contracted pair replaced by its result at the end) with the fewest operations, or with
+    peak_first the smallest largest intermediate (then the fewest operations).'''
     def size(idx):
         n = 1
         for c in idx:
@@ -97,12 +116,13 @@ def _best_sequence(subs, out, space, dims):
         return n
     best = [None]
     def rec(cur, seq, flops, peak):
-        if best[0] is not None and flops > best[0][0]:
+        if best[0] is not None and ((peak, flops) if peak_first else (flops,)) > \
+                ((best[0][1], best[0][0]) if peak_first else (best[0][0],)):
             return
         if len(cur) <= 2:
             last = size(set(cur[0]) | set(cur[1])) if len(cur) == 2 else 0
-            key = (flops + last, peak)
-            if best[0] is None or key < best[0][:2]:
+            key = (peak, flops + last) if peak_first else (flops + last, peak)
+            if best[0] is None or key < ((best[0][1], best[0][0]) if peak_first else best[0][:2]):
                 best[0] = (flops + last, peak, list(seq))
             return
         for i in range(len(cur)):
@@ -131,19 +151,26 @@ def factorize(funcs, dims):
             # the order of the pairwise contractions: exhaustive over all sequences (at most a
             # few dozen for the 3- and 4-operand terms), fewest total operations, then the
             # smallest largest intermediate
-            plan = _best_sequence([s_ for _, s_ in ops], out, space, dims) if (EXHAUSTIVE and len(ops) > 2) else None
+            limit = max(int(np.prod([dims[space[c]] for c in s_])) for _, s_ in ops + [(None, out)])
+            if EXHAUSTIVE and len(ops) > 2:
+                plan = _best_sequence([s_ for _, s_ in ops], out, space, dims)
+            else:
+                # greedy; where it has to exceed the limit, the sequence with the smallest
+                # largest intermediate (a term of four or five operands: a few hundred sequences)
+                plan, peak = _greedy_sequence(ops, out, space, dims, limit)
+                if peak > limit:
+                    plan = _best_sequence([s_ for _, s_ in ops], out, space, dims, peak_first=True)
             while len(ops) > 2:
-                if plan is not None:
-                    i, j = plan.pop(0)
-                else:
-                    i, j = _greedy_pair(ops, out, space, dims)
+                i, j = plan.pop(0)
                 rest = ''.join(s for k, (_, s) in enumerate(ops) if k not in (i, j)) + out
                 pair_idx = set(ops[i][1]) | set(ops[j][1])
                 kept = ''.join(sorted(c for c in pair_idx if c in rest))
                 (cops, cout), back = canonical([ops[i], ops[j]], kept)
+                sp = ''.join(space[back[c]] for c in cout)
                 key = (cops, cout)
+                if 16 * np.prod([dims[x] for x in sp]) > SHARE_MAX:
+                    key = (cops, cout, len(inter))      # not shared
                 if key not in inter:
-                    sp = ''.join(space[back[c]] for c in cout)
                     inter[key] = ('I%d' % len(inter), cops, cout, sp)
                 name = inter[key][0]
                 newsubs = ''.join(back[c] for c in cout)
@@ -241,11 +268,12 @@ class _Lazy(dict):
                     need.add(d)
                     stack.append(d)
         out.append('USES_%s = %r' % (fn, dict(uses)))
-        out.append('def %s(f, v, t, rdm):' % fn)
+        out.append('def %s(f, v, t, rdm, **extra):' % fn)
         out.append('    env = dict(f=f, v=v, t=t, gamma1=rdm.get("gamma1"), eta1=rdm.get("eta1"),')
         out.append('               lambda2=rdm.get("lambda2"), lambda3=rdm.get("lambda3"), lambda4=rdm.get("lambda4"),')
         out.append('               lambda5=rdm.get("lambda5"), Gamma1=rdm.get("Gamma1"), Gamma2=rdm.get("Gamma2"),')
         out.append('               Gamma3=rdm.get("Gamma3"))')
+        out.append('    env.update(extra)       # further tensors (zeroth-order Hamiltonian, T+, ..)')
         out.append('    X = _Lazy(env, USES_%s)' % fn)
         out.append('    r = {}')
         for kind, lhs, outsubs, fixed, var_subs, members in groups:
@@ -263,6 +291,75 @@ class _Lazy(dict):
         out.append('    return r')
         out.append('')
     return '\n'.join(out) + '\n'
+
+
+def memory_profile(path, dims, top=8):
+    """Check of an emitted module without running it: the size of every intermediate (complex
+    128) and the largest live set of intermediates along the evaluation order of _Lazy with
+    the USES_ reference counts, for each function.  Returns the report as text."""
+    inter, uses, bodies, fn = {}, {}, {}, None
+    for line in open(path):
+        if line.startswith("    'I"):
+            m = re.match(r"    '(I\d+)': \('([^']*)', (\[.*\])\),", line)
+            inter[m.group(1)] = (m.group(2), eval(m.group(3)))
+        elif line.startswith('USES_'):
+            name, val = line.split('=', 1)
+            uses[name.strip()[5:]] = eval(val)
+        elif line.startswith('def '):
+            fn = re.match(r'def (\w+)\(', line).group(1)
+            bodies[fn] = []
+        elif fn is not None and line.startswith('    '):
+            bodies[fn].append(line)
+    space, size = {}, {}
+    def sp(key):
+        if not key.startswith('I'):
+            return re.search(r'\["(\w*)"\]', key).group(1)
+        if key not in space:
+            expr, ops = inter[key]
+            ins, out = expr.split('->')
+            letter = {}
+            for o, s in zip(ops, ins.split(',')):
+                letter.update(zip(s, sp(o)))
+            space[key] = ''.join(letter[c] for c in out)
+            size[key] = 16 * int(np.prod([dims[letter[c]] for c in out]))
+        return space[key]
+    for k in sorted(inter, key=lambda x: int(x[1:])):     # operands precede their users
+        sp(k)
+    GB = 1e9
+    rep = ['%d intermediates: > 1 GB %d, > 10 GB %d, largest:' % (
+        len(size), sum(x > GB for x in size.values()), sum(x > 10 * GB for x in size.values()))]
+    for k, x in sorted(size.items(), key=lambda y: -y[1])[:top]:
+        rep.append('  %-8s %-10s %8.2f GB  %s' % (k, space[k], x / GB, inter[k][0]))
+    for f, body in bodies.items():
+        if f not in uses:
+            continue
+        left, live, cur, peak = dict(uses[f]), {}, [0], [0, []]
+        def rel(k):
+            left[k] = left.get(k, 0) - 1
+            if left[k] == 0 and k in live:
+                cur[0] -= live.pop(k)
+        def compute(k):
+            if k in live:
+                return
+            ops = [o for o in inter[k][1] if o.startswith('I')]
+            for o in ops:
+                compute(o)
+            live[k] = size[k]
+            cur[0] += size[k]
+            if cur[0] > peak[0]:
+                peak[0], peak[1] = cur[0], sorted(live, key=lambda y: -live[y])[:3]
+            for o in ops:
+                rel(o)
+        for line in body:
+            if 'X.release(' in line:
+                for k in eval(line.split('X.release(', 1)[1].rsplit(')', 1)[0]):
+                    rel(k)
+                continue
+            for k in re.findall(r"(?:get_operand\(|X\[)'(I\d+)'", line):
+                compute(k)
+        rep.append('%s: peak live intermediates %.2f GB (largest then: %s)' % (
+            f, peak[0] / GB, ', '.join('%s %s %.2f GB' % (k, space[k], size[k] / GB) for k in peak[1])))
+    return '\n'.join(rep)
 
 
 if __name__ == '__main__':
