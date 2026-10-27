@@ -225,6 +225,29 @@ def _lc(*cx):
             out[i] += c * x[i]
     return out
 
+
+def _es(expr, a, b, limit=2 ** 31):
+    # np.einsum of two operands; a second operand above limit elements is cut along its first
+    # index that stays in the output (einsum would otherwise copy it whole into the order of
+    # its matrix product)
+    ins, out = expr.split('->')
+    sa, sb = ins.split(',')
+    cut = [k for k, x in enumerate(sb) if x in out and x not in sa]
+    if b.size <= limit or not cut:
+        return np.einsum(expr, a, b, optimize=True)
+    k = cut[0]
+    pos = out.index(sb[k])
+    step = max(1, int(b.shape[k] * limit / b.size))
+    res = None
+    for i0 in range(0, b.shape[k], step):
+        part = np.einsum(expr, a, b[(slice(None),) * k + (slice(i0, i0 + step),)], optimize=True)
+        if res is None:
+            shape = list(part.shape)
+            shape[pos] = b.shape[k]
+            res = np.empty(shape, dtype=np.result_type(a, b))
+        res[(slice(None),) * pos + (slice(i0, i0 + step),)] = part
+    return res
+
 """
 
 
@@ -299,7 +322,7 @@ class _Lazy(dict):
                 out.append('    r[%r] = r.get(%r, 0) + np.einsum(%r, %s)' % (lhs, lhs, var_subs + '->' + outsubs, ssum))
             else:
                 expr = fixed[1] + ',' + var_subs + '->' + outsubs
-                out.append('    r[%r] = r.get(%r, 0) + np.einsum(%r, %s, %s, optimize=True)'
+                out.append('    r[%r] = r.get(%r, 0) + _es(%r, %s, %s)'
                            % (lhs, lhs, expr, arg(fixed[0]), ssum))
             if used:
                 out.append('    X.release(%r)' % used)
@@ -378,13 +401,19 @@ def memory_profile(path, dims, top=8):
 
 
 def rewrite_sums(path):
-    """An emitted module from before _lc: the sums of operands written as expressions replaced by
-    _lc calls and the helper added; the file is replaced atomically.  Returns the number of sums."""
+    """An emitted module from before _lc and _es: the sums of operands written as expressions replaced
+    by _lc calls, the einsums of two operands of the final lines by _es, the helpers added; the file
+    is replaced atomically.  Returns the number of lines changed."""
     import os
     src = open(path).read()
-    if 'def _lc(' in src:
+    if 'def _es(' in src:
         return 0
+    if 'def _lc(' in src:
+        a = src.index('\ndef _lc(')
+        b = src.index('\nUSES_', a)
+        src = src[:a] + src[b:]
     src = src.replace('\n\nUSES_', '\n\n' + _LC_SRC + '\nUSES_', 1)
+    src, n0 = re.subn(r"\+ np\.einsum\(('[^']*,[^']*->[^']*', .*), optimize=True\)$", r"+ _es(\1)", src, flags=re.M)
     term = r"-?[0-9.e+-]+ \* (?:X\['I\d+'\]|X\.get_operand\('[^']*'\))"
     terms = r"%s(?: \+ %s)+" % (term, term)
     def lc(text):
@@ -394,7 +423,7 @@ def rewrite_sums(path):
     tmp = path + '.tmp'
     open(tmp, 'w').write(src)
     os.replace(tmp, path)
-    return n1 + n2
+    return n0 + n1 + n2
 
 
 if __name__ == '__main__':
