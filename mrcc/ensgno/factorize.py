@@ -215,6 +215,19 @@ def _group(acc):
         yield 2, lhs, out, fixed, var_subs, members
 
 
+_LC_SRC = """
+def _lc(*cx):
+    # c0 x0 + c1 x1 + .. with one new array (an expression would hold two temporaries of the
+    # full size besides the result), the further terms added in slices of the first axis
+    out = np.multiply(cx[0], cx[1])
+    for c, x in zip(cx[2::2], cx[3::2]):
+        for i in range(out.shape[0]):
+            out[i] += c * x[i]
+    return out
+
+"""
+
+
 def emit(inter, lines, tensors):
     out = ['# factorized by mrcc/ensgno/factorize.py; do not edit', 'import numpy as np', '',
            'TENSORS = %r' % tensors, '']
@@ -248,7 +261,8 @@ class _Lazy(dict):
             if self.left[k] == 0:
                 self.pop(k, None)
 
-''')
+
+''' + _LC_SRC)
     deps = {name: [k for k, _ in cops if k.startswith('I')] for name, cops, _, _ in inter.values()}
     for fn, acc in lines.items():
         groups = list(_group(acc))
@@ -279,13 +293,14 @@ class _Lazy(dict):
         for kind, lhs, outsubs, fixed, var_subs, members in groups:
             arg = lambda k: ('X[%r]' % k) if k.startswith('I') else ('X.get_operand(%r)' % k)
             used = [k for k in ([fixed[0]] if fixed else []) + [k for k, _ in members] if k.startswith('I')]
-            ssum = ' + '.join('%r * %s' % (c, arg(k)) for k, c in members)
+            ssum = ' + '.join('%r * %s' % (c, arg(k)) for k, c in members) if len(members) == 1 else \
+                '_lc(%s)' % ', '.join('%r, %s' % (c, arg(k)) for k, c in members)
             if kind == 1:
                 out.append('    r[%r] = r.get(%r, 0) + np.einsum(%r, %s)' % (lhs, lhs, var_subs + '->' + outsubs, ssum))
             else:
                 expr = fixed[1] + ',' + var_subs + '->' + outsubs
                 out.append('    r[%r] = r.get(%r, 0) + np.einsum(%r, %s, %s, optimize=True)'
-                           % (lhs, lhs, expr, arg(fixed[0]), ssum if len(members) == 1 else '(' + ssum + ')'))
+                           % (lhs, lhs, expr, arg(fixed[0]), ssum))
             if used:
                 out.append('    X.release(%r)' % used)
         out.append('    return r')
@@ -362,6 +377,26 @@ def memory_profile(path, dims, top=8):
     return '\n'.join(rep)
 
 
+def rewrite_sums(path):
+    """An emitted module from before _lc: the sums of operands written as expressions replaced by
+    _lc calls and the helper added; the file is replaced atomically.  Returns the number of sums."""
+    import os
+    src = open(path).read()
+    if 'def _lc(' in src:
+        return 0
+    src = src.replace('\n\nUSES_', '\n\n' + _LC_SRC + '\nUSES_', 1)
+    term = r"-?[0-9.e+-]+ \* (?:X\['I\d+'\]|X\.get_operand\('[^']*'\))"
+    terms = r"%s(?: \+ %s)+" % (term, term)
+    def lc(text):
+        return '_lc(%s)' % ', '.join(x.replace(' * ', ', ', 1) for x in text.split(' + '))
+    src, n1 = re.subn(r"\((%s)\)" % terms, lambda m: lc(m.group(1)), src)
+    src, n2 = re.subn(r"(np\.einsum\('[^']*', )(%s)\)" % terms, lambda m: m.group(1) + lc(m.group(2)) + ')', src)
+    tmp = path + '.tmp'
+    open(tmp, 'w').write(src)
+    os.replace(tmp, path)
+    return n1 + n2
+
+
 if __name__ == '__main__':
     src = open(sys.argv[1]).read()
     dims = {'c': int(sys.argv[3]), 'a': int(sys.argv[4]), 'v': int(sys.argv[5])}
@@ -372,3 +407,4 @@ if __name__ == '__main__':
     nterms = sum(len(t) for t in funcs.values())
     nfinal = sum(len(a) for a in lines.values())
     print('%d terms -> %d intermediates + %d final contractions' % (nterms, len(inter), nfinal))
+
