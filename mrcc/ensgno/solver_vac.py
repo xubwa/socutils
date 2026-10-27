@@ -120,9 +120,11 @@ def fold_terms(path, rank, jmax):
 
 
 class EnsembleVac:
-    '''Same arguments as solver.EnsembleGNO; eqs: an imported equation module (vacuum order).'''
+    '''Same arguments as solver.EnsembleGNO; eqs: an imported equation module (vacuum order);
+    maxext: the T blocks with at most maxext core and maxext virtual indices (the module must be
+    generated with the same restriction, generate_vac.py).'''
 
-    def __init__(self, h1, eri, ncore, nact, nelecas, vecs, weights, eqs, rank=2, jmax=2):
+    def __init__(self, h1, eri, ncore, nact, nelecas, vecs, weights, eqs, rank=2, jmax=2, maxext=None):
         self.eqs = eqs
         n = h1.shape[0]
         self.n, self.ncore, self.nact, self.nelecas, self.rank = n, ncore, nact, nelecas, rank
@@ -155,6 +157,8 @@ class EnsembleVac:
             for up in itertools.combinations_with_replacement('va', k):
                 for lo in itertools.combinations_with_replacement('ca', k):
                     if set(up) == {'a'} and set(lo) == {'a'}:
+                        continue
+                    if maxext is not None and (lo.count('c') > maxext or up.count('v') > maxext):
                         continue
                     self.tkeys.append(''.join(sorted(lo, key=ORDER.get)) + ''.join(sorted(up, key=ORDER.get)))
         self.shapes = {k: tuple(len(sl[x]) for x in k) for k in self.tkeys}

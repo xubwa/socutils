@@ -16,14 +16,19 @@ Coefficients are exact rationals (wickd's rhs_factor).  The BCH series is split 
 commutators with one T block each, so that every wickd contraction stays small; the terms are
 written as lines (function, lhs, numerator, denominator, einsum script, operands) to OUTFILE.
 
-python generate_vac.py M RANK OUTFILE [NPROC] [J]
+python generate_vac.py M RANK OUTFILE [NPROC] [J] [MAXEXT]
+
+MAXEXT: keep only the T blocks and residual components with at most MAXEXT core indices among the
+annihilated and at most MAXEXT virtual indices among the created ones (MAXEXT = 2 with RANK = 3:
+the singles and doubles relative to the CAS, including the rank-3 blocks with active indices,
+without the triple excitations out of the CAS).
 '''
 import sys, time, itertools, multiprocessing
 from fractions import Fraction
 
 sys.path.insert(0, '/home/xwang405/apps/wickd-py')
 
-RANK, J = 2, 2       # set from the command line below (the workers are forked and inherit them)
+RANK, J, MAXEXT = 2, 2, None   # set from the command line below (the workers are forked and inherit them)
 
 
 def blocks(rank):
@@ -32,6 +37,8 @@ def blocks(rank):
         for up in itertools.combinations_with_replacement('va', k):
             for lo in itertools.combinations_with_replacement('ca', k):
                 if set(up) == {'a'} and set(lo) == {'a'}:
+                    continue
+                if MAXEXT is not None and (lo.count('c') > MAXEXT or up.count('v') > MAXEXT):
                     continue
                 out.append(' '.join([x + '+' for x in up] + list(lo)))
     return out
@@ -45,6 +52,8 @@ def wanted(key):
     if set(lo + up) <= {'a'}:
         return 'heff' if len(lo) <= 2 else None
     if any(x == 'v' for x in lo) or any(x == 'c' for x in up):
+        return None
+    if MAXEXT is not None and (lo.count('c') > MAXEXT or up.count('v') > MAXEXT):
         return None
     nlo_a, nup_a = lo.count('a'), up.count('a')
     k = len(lo)
@@ -102,6 +111,7 @@ if __name__ == '__main__':
     M = int(sys.argv[1]); RANK = int(sys.argv[2]); OUT = sys.argv[3]
     NPROC = int(sys.argv[4]) if len(sys.argv) > 4 else 1
     J = int(sys.argv[5]) if len(sys.argv) > 5 else 2
+    MAXEXT = int(sys.argv[6]) if len(sys.argv) > 6 else None
     t0 = time.time()
     nb = len(blocks(RANK))
     seqs = [()] + [s for m in range(1, M + 1) for s in itertools.product(range(nb), repeat=m)]

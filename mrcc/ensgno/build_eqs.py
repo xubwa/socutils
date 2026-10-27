@@ -9,15 +9,18 @@ from socutils.mrcc.ensgno import factorize as F
 import re
 M = sys.argv[1]
 R, NC, NA, NV, NP = [int(x) for x in sys.argv[2:7]]
+MAXEXT = int(sys.argv[7]) if len(sys.argv) > 7 else None
+RX = 'r%d' % R + ('x%d' % MAXEXT if MAXEXT is not None else '')
 here = os.path.dirname(os.path.abspath(__file__))
-tsv = os.path.join(here, 'terms_vac_m%s_r%d.tsv' % (M, R))
+tsv = os.path.join(here, 'terms_vac_m%s_%s.tsv' % (M, RX))
 t0 = time.time()
 if not os.path.exists(tsv):
-    subprocess.check_call([sys.executable, os.path.join(here, 'generate_vac.py'), str(M), str(R), tsv, str(NP)])
+    subprocess.check_call([sys.executable, os.path.join(here, 'generate_vac.py'), str(M), str(R), tsv, str(NP), '2']
+                          + ([str(MAXEXT)] if MAXEXT is not None else []))
 src = fold_terms(tsv, R, 2)
 funcs = F.parse(src)
 inter, lines = F.factorize(funcs, {'c': NC, 'a': NA, 'v': NV})
-out = os.path.join(here, 'eqs_vac_m%s_r%d_fact.py' % (M, R))
+out = os.path.join(here, 'eqs_vac_m%s_%s_fact.py' % (M, RX))
 tensors = eval(re.search(r'TENSORS = (.*)', src).group(1))
 open(out, 'w').write(F.emit(inter, lines, tensors))
 nterms = sum(len(t) for t in funcs.values())
