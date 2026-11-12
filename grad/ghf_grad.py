@@ -44,7 +44,10 @@ def grad_elec(mf_grad, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None):
     if mo_coeff is None:  mo_coeff = mf.mo_coeff
     log = logger.Logger(mf_grad.stdout, mf_grad.verbose)
 
-    hcore_deriv = mf_grad.hcore_generator(mol)
+    # X2C helpers with hcore_grad: the one-electron part through the
+    # effective densities of the decoupling (one adjoint for all atoms)
+    x2c_hcore_grad = getattr(getattr(mf, 'with_x2c', None), 'hcore_grad', None)
+    hcore_deriv = None if x2c_hcore_grad is not None else mf_grad.hcore_generator(mol)
     s1 = mf_grad.get_ovlp(mol)
     dm0 = mf.make_rdm1(mo_coeff, mo_occ)
     dm0 = mf_grad._tag_rdm1 (dm0, mo_coeff=mo_coeff, mo_occ=mo_occ)
@@ -57,18 +60,23 @@ def grad_elec(mf_grad, mo_energy=None, mo_coeff=None, mo_occ=None, atmlst=None):
     dme0 = mf_grad.make_rdm1e(mo_energy, mo_coeff, mo_occ)
     if atmlst is None:
         atmlst = range(mol.natm)
+    if x2c_hcore_grad is not None:
+        t0 = (logger.process_clock(), logger.perf_counter())
+        de_h = x2c_hcore_grad(dm0, atmlst)
+        log.timer('gradients of the X2C one-electron Hamiltonian', *t0)
     aoslices = mol.aoslice_by_atom()
     de = numpy.zeros((len(atmlst),3), dtype=complex)
     nao = mol.nao_nr()
     for k, ia in enumerate(atmlst):
         shl0, shl1, p0, p1 = aoslices[ia]
-        h1ao = hcore_deriv(ia)
-
-        if h1ao.shape[-1] == dm0.shape[-1]//2:
-            h1ao = numpy.asarray([scipy.linalg.block_diag(h1ao[i],h1ao[i]) for i in range(3)])
-
-        # Be careful with the contraction order when h1, vhf1, and dm0 are complex
-        de[k] += numpy.einsum('xij,ji->x', h1ao, dm0)
+        if hcore_deriv is None:
+            de[k] += de_h[k]
+        else:
+            h1ao = hcore_deriv(ia)
+            if h1ao.shape[-1] == dm0.shape[-1]//2:
+                h1ao = numpy.asarray([scipy.linalg.block_diag(h1ao[i],h1ao[i]) for i in range(3)])
+            # Be careful with the contraction order when h1, vhf1, and dm0 are complex
+            de[k] += numpy.einsum('xij,ji->x', h1ao, dm0)
         de[k] += numpy.einsum('xij,ji->x', vhf[:,p0:p1], dm0[:,p0:p1]) * 2
         de[k] += numpy.einsum('xij,ji->x', vhf[:,p0+nao:p1+nao], dm0[:,p0+nao:p1+nao]) * 2
         # s1 is real for ghf

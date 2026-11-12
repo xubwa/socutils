@@ -112,6 +112,90 @@ def _hfw1_adjoint(helper, blocks, dm2c, x_response):
     return to_2c_adjoint(x, r, dm2c), None
 
 
+def _bilinear_rows(v1, a, p0, p1):
+    '''sum over the rows i in [p0, p1) of v1[x,i,j] a[j,i], plus the Hermitian
+    counterpart (the derivative of the ket function), as pyscf.grad.dhf.'''
+    return (np.einsum('xij,ji->x', v1[:, p0:p1], a[:, p0:p1])
+            + np.einsum('xji,ji->x', v1[:, p0:p1].conj(), a[p0:p1]))
+
+
+def hcore_grad(helper, dm2c, atmlst=None):
+    '''Nuclear gradient of tr(D h_X2C) for the 2c spinor density dm2c (the
+    contracted basis of helper.mol), (len(atmlst), 3).
+
+    h_X2C = [U+ F4c U]_++ - V2c[rho2c], F4c = h4c + V4c[rho4c] (amf_type
+    'x2cmp'; 'x2camf': F4c = h4c and the atomic spin-orbit term, which is
+    one-centre and translation invariant, has no gradient).  The decoupling
+    enters through the effective 4c densities of dm2c (one adjoint for all
+    atoms):
+
+        d tr(D h_X2C)/dR = tr(Gh dF4c/dR) + tr(GS dS4c/dR) - tr(D dV2c/dR)
+
+    with dF4c/dR = dh4c/dR + dV4c[rho4c]/dR, the atomic densities rho4c,
+    rho2c moving with their atoms.  The one-centre part of V4c, V2c (taken
+    from the atomic calculations) is translation invariant, so the full J-K
+    derivative integrals are its derivative.  Gaunt/Breit derivative
+    integrals are not available in libcint: raises for those in 'x2cmp'.
+    '''
+    from pyscf.grad import dhf as dhf_grad
+    flavor = helper.amf_type
+    if flavor not in ('x2camf', 'x2cmp'):
+        raise NotImplementedError('nuclear gradients of the %s Hamiltonian' % flavor)
+    if flavor == 'x2cmp' and (helper.gaunt or helper.breit):
+        raise NotImplementedError('nuclear gradients of x2cmp with Gaunt/Breit '
+                                  '(no derivative integrals); use with_gaunt=False, with_breit=False')
+    if helper.h4c_ext is not None:
+        raise NotImplementedError('nuclear gradients with an external 4c potential (h4c_ext)')
+    if helper.h4c is None:
+        helper.get_hcore(helper.mol)
+    mol = helper.mol
+    xmol, contr = _decontract_spinor(mol, helper.xuncontract)
+    if atmlst is None:
+        atmlst = range(mol.natm)
+    dmx = reduce(np.dot, (contr, dm2c, contr.conj().T))
+    gh, gs = helper.get_hfw1_adjoint(dmx, x_response=True)
+
+    n2c = xmol.nao_2c()
+    c = lib.param.LIGHT_SPEED
+    aoslices = xmol.aoslice_2c_by_atom()
+    h1 = dhf_grad.get_hcore(xmol)
+    s1 = dhf_grad.get_ovlp(xmol)
+    if flavor == 'x2cmp':
+        rho4c = helper.density_4c
+        rho2c = helper.density_2c
+        v4_rho = dhf_grad.get_coulomb_hf(xmol, rho4c)
+        v4_gh = dhf_grad.get_coulomb_hf(xmol, gh)
+        pad = np.zeros((2 * n2c, 2 * n2c), dtype=complex)
+        pad[:n2c, :n2c] = rho2c
+        v2_rho = dhf_grad.get_coulomb_hf(xmol, pad, level='LLLL')[:, :n2c, :n2c]
+        pad[:n2c, :n2c] = dmx
+        v2_dm = dhf_grad.get_coulomb_hf(xmol, pad, level='LLLL')[:, :n2c, :n2c]
+
+    de = np.zeros((len(atmlst), 3))
+    for k, ia in enumerate(atmlst):
+        p0, p1 = aoslices[ia][2:]
+        # bare 4c one-electron Hamiltonian: the operator derivative of the
+        # nuclear attraction of atom ia, and the basis functions on ia
+        with xmol.with_rinv_at_nucleus(ia):
+            z = -xmol.atom_charge(ia)
+            vn = z * xmol.intor('int1e_iprinv_spinor', comp=3)
+            wn = z * xmol.intor('int1e_ipsprinvsp_spinor', comp=3)
+        v = np.zeros((3, 2 * n2c, 2 * n2c), dtype=complex)
+        v[:, :n2c, :n2c] = vn
+        v[:, n2c:, n2c:] = wn * (.25 / c**2)
+        v[:, p0:p1] += h1[:, p0:p1]
+        v[:, n2c + p0:n2c + p1] += h1[:, n2c + p0:n2c + p1]
+        g = np.einsum('xij,ji->x', v + v.conj().transpose(0, 2, 1), gh)
+        for q0, q1 in ((p0, p1), (n2c + p0, n2c + p1)):
+            g += _bilinear_rows(s1, gs, q0, q1)
+            if flavor == 'x2cmp':
+                g += _bilinear_rows(v4_rho, gh, q0, q1) + _bilinear_rows(v4_gh, rho4c, q0, q1)
+        if flavor == 'x2cmp':
+            g -= _bilinear_rows(v2_rho, dmx, p0, p1) + _bilinear_rows(v2_dm, rho2c, p0, p1)
+        de[k] = g.real
+    return de
+
+
 def extract_ith_integral(atm_integrals, idx):
     out = {}
     for key, value in atm_integrals.items():
@@ -702,6 +786,8 @@ def x2cmp(x2cobj, verbose=None, gaunt=False, breit=False, pcc=True, aoc=False, n
         fock_4c = x2cobj.h4c + veff_4c
         x, st, r, h2c = x2c1e_hfw0_4cmat(fock_4c, s4c, xmol)
         x2cobj.veff_2c=veff_2c
+        # the atomic densities of the model potential (nuclear gradients)
+        x2cobj.density_4c = density_4c
         h_x2c = to_2c(x, r, fock_4c) - veff_2c
         x2cobj.h4c = h1e_4c + veff_4c
         x2cobj.soc_matrix = h_x2c - to_2c(x, r, h1e_4c)
@@ -1119,6 +1205,11 @@ class SpinorX2CMPHelper(x2c.x2c.SpinorX2CHelper):
         x_response=False (the plain picture change has no metric term).'''
         return _hfw1_adjoint(self, self._x2c_blocks(), dm2c, x_response)
 
+    def hcore_grad(self, dm, atmlst=None):
+        '''Nuclear gradient of tr(D h_X2C) for the spinor density dm, see
+        :func:`hcore_grad`.'''
+        return hcore_grad(self, dm, atmlst)
+
     def get_xr(self):
         if self.h4c is None:
             self.get_hcore(self.mol)
@@ -1232,6 +1323,14 @@ class SpinOrbitalX2CMPHelper(x2c.x2c.SpinOrbitalX2CHelper):
         one-electron perturbation is a contraction.  GS is None for
         x_response=False (the plain picture change has no metric term).'''
         return _hfw1_adjoint(self, self._x2c_blocks(), dm2c, x_response)
+
+    def hcore_grad(self, dm, atmlst=None):
+        '''Nuclear gradient of tr(D h_X2C) for the GHF density dm (alpha,
+        beta blocks), see :func:`hcore_grad`: the density is taken to the
+        spinor basis of the decoupling, D_sp = U+ D U with U = [ca; cb].'''
+        ca, cb = self.mol.sph2spinor_coeff()
+        u = np.vstack((ca, cb))
+        return hcore_grad(self, reduce(np.dot, (u.conj().T, dm, u)), atmlst)
 
 X2CMP = SpinorX2CMPHelper
 
