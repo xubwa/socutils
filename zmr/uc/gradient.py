@@ -272,10 +272,10 @@ def active_two_body(pt, pclass, b, g, state=0, traces=None):
     return 0.25 * d2
 
 
-def ccvv_states(pt, ctx, rho):
-    '''ccvv of several model states in one pass over its labels: ([(D_aa, b, g, traces)]
-    per target (zmr.uc.density.ccvv_active), g[n, J] of the CI gradient
-    (zmr.reference.ci_gradient.class_g)); the amplitudes of every block once for both.'''
+def ccvv_states_reference(pt, ctx, rho):
+    '''ccvv of several model states in one Python pass over its labels: ([(D_aa, b, g,
+    traces)] per target (zmr.uc.density.ccvv_active), g[n, J] of the CI gradient
+    (zmr.reference.ci_gradient.class_g)); the reference of ccvv_states.'''
     from socutils.zmr.reference import ci_gradient as cg
     from socutils.zmr.uc import classes, density
     pclass = classes.CLASS_BY_NAME['ccvv']
@@ -294,6 +294,67 @@ def ccvv_states(pt, ctx, rho):
     for x in gj:
         g = x.sum(axis=0)
         traces = [(numpy.trace(y), j) for y, j in zip(x, states)]
+        act.append((density._active_block(pt, pclass, b, g, traces), b, g, traces))
+    return act, acc.g()
+
+
+def ccvv_states(pt, ctx, rho):
+    '''ccvv_states_reference from the native kernel: a ccvv label e carries a scalar v_e and
+    its denominator delta_e only, and the first-order space is the model space, so every
+    quantity is a combination of
+
+        F1(x)    = sum_e |v_e|^2 / (delta_e + x),
+        F2(x, y) = sum_e |v_e|^2 / ((delta_e + x)(delta_e + y))
+                 = (F1(x) - F1(y)) / (y - x)   (x != y),   sum |v|^2 / (delta + x)^2   (x = y)
+
+    at x = mu_k - s_J (zmr.lib.kernels.w12_ccvv, one pass over the core pairs, Kramers pairs
+    halved): with a^J_k = t[J, k], tau_k = sum_I conj(rho_IJ) a^I_k, P = pinv(T)^T,
+
+        g^J[k, k']   = a_k conj(tau_k') F2(x_k, x_k'),
+        Q_K^J        = P^+ diag(conj tau) F2 diag(a) P,     Q_S^J likewise with
+        G2[k, k']    = F1(x_k) - (x_k' + s_J) F2(x_k, x_k') for the denominators,
+        tau_J        = sum S * Q_K^J.'''
+    from socutils.zmr.lib import kernels
+    from socutils.zmr.reference import ci_gradient as cg
+    from socutils.zmr.uc import classes, density
+    pclass = classes.CLASS_BY_NAME['ccvv']
+    b, mu, t, s, rho_, states = density.model_spaces(pt, pclass, rho=rho)
+    rhos, single = density.stack_levels(rho_)
+    nl, nj, nk = len(rhos), len(states), len(mu)
+    a = t[:, :, 0]                                              # (J, k)
+    x = mu[None, :] - numpy.asarray(s)[:, None]                 # (J, k)
+    pairs = classes.kramers_pairs(ctx)
+    res = kernels.w12_ccvv(ctx.eris.cd_block('vc'), ctx.eps_v, ctx.eps_c, x.ravel(), pairs=pairs)
+    if res is None:
+        return ccvv_states_reference(pt, ctx, rho)
+    f1 = res[0].reshape(nj, nk)
+    d2 = res[1].reshape(nj, nk)
+    f2 = numpy.empty((nj, nk, nk))
+    for j in range(nj):
+        dx = x[j][None, :] - x[j][:, None]                       # x_k' - x_k
+        near = abs(dx) < 1e-7 * max(1.0, abs(x[j]).max())
+        f2[j] = numpy.where(near, 0.5 * (d2[j][:, None] + d2[j][None, :]),
+                            (f1[j][:, None] - f1[j][None, :]) / numpy.where(near, 1.0, dx))
+    acc = cg.QAccumulator(pt, pclass, t, s, rho_, states)
+    p = acc.tp                                                  # (k, A), A = the states
+    gj = numpy.zeros((nl, nj, nk, nk), dtype=numpy.complex128)
+    for j in range(nj):
+        r1 = (a[j] * f1[j]) @ p                                 # sum_e conj(v) Y_R
+        g2 = f1[j][:, None] - (x[j][None, :] + s[j]) * f2[j]
+        for lv, rho_l in enumerate(rhos):
+            tau = rho_l[:, j].conj() @ a                        # (k,)
+            gj[lv, j] = a[j][:, None] * tau.conj()[None, :] * f2[j].T
+            m = p.conj().T @ (tau.conj()[:, None] * f2[j] * a[j][None, :]) @ p
+            mg = p.conj().T @ (tau.conj()[:, None] * g2 * a[j][None, :]) @ p
+            yv = p.conj().T @ (tau.conj() * f1[j])
+            acc.q_s[lv] += rho_l[:, j][:, None] * r1[None, :] - mg
+            acc.q_s[lv][:, j] += yv
+            acc.q_k[lv] += m
+            acc.tau[lv, j] += numpy.vdot(acc.smat.conj(), m)
+    act = []
+    for xg in gj:
+        g = xg.sum(axis=0)
+        traces = [(numpy.trace(y), j) for y, j in zip(xg, states)]
         act.append((density._active_block(pt, pclass, b, g, traces), b, g, traces))
     return act, acc.g()
 

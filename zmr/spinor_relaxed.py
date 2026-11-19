@@ -151,6 +151,19 @@ def _e2_terms(mc, mf, mo, resp, out, nfrozen, states):
     return g_orb, g_parts, mo @ d.T @ mo.conj().T
 
 
+def _check_not_degenerate(energies, state, tol=1e-8):
+    '''A state of the averaged CASSCF degenerate with another one (a member of a Kramers
+    pair) is not a target of its own: which combination the solver picks is arbitrary, and
+    the state-specific E2 of a combination depends on it.'''
+    e = numpy.asarray(energies)
+    others = [j for j in range(len(e)) if j != state and abs(e[j] - e[state]) < tol]
+    if others:
+        raise ValueError('state %d is degenerate with state(s) %s of the averaged CASSCF: '
+                         'use relaxed_rdm1_levels (the multiplet averaged, time-even '
+                         'properties) or relaxed_level_matrix (time-odd ones)'
+                         % (state, others))
+
+
 def relaxed_rdm1(mc, mf, mo, ci, weights, state=0, cderi=None, max_memory=4000,
                  return_parts=False, nfrozen=0):
     '''AO (j-spinor) density of state `state` of the averaged CASSCF (orbitals mo, CI
@@ -163,6 +176,7 @@ def relaxed_rdm1(mc, mf, mo, ci, weights, state=0, cderi=None, max_memory=4000,
     mo, _ = frozen_partition(mf, mc, mo, ci, weights, nfrozen, cderi)
     resp = zmc_response.SAResponse(mc, mo, ci, weights, cderi=cderi)
     resp.cderi = cderi
+    _check_not_degenerate(resp.e, state)
     pt = build_pt(mf, mc, mo, ci[state][:, None], cderi, max_memory=max_memory, nfrozen=nfrozen)
     out = gradient.derivatives(pt, max_memory=max_memory,
                                frozen_coeff=mo[:, :nfrozen] if nfrozen else None)

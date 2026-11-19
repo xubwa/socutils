@@ -545,3 +545,70 @@ def test_spinor_derivatives_kramers():
         without = gradient.derivatives(pt, frozen_coeff=fc)
         for key in ('d', 'grad', 'g_ci'):
             assert abs(with_tr[key] - without[key]).max() < 1e-10, (nf, key)
+
+
+def test_ccvv_states_native_vs_reference():
+    '''zmr.uc.gradient.ccvv_states (closed form from the native w12_ccvv sums, Kramers pairs
+    halved) against the Python pass over the labels, for all levels of an SA-4 spinor
+    PC-NEVPT2 (water; the triplet degenerate) and of the scalar SA-3 of asymmetric water.'''
+    from pyscf import gto, scf, mcscf
+    from pyscf.df import incore
+    from socutils.fci import zfci
+    from socutils.mcscf import zmcscf
+    from socutils.scf import spinor_hf
+    from socutils.zmr import spinor_relaxed
+    from socutils.zmr.nr import density as nr_density
+    from socutils.zmr.uc import density, gradient
+    geom = 'O 0 0 0.1173; H 0 0.7172 -0.4892; H 0 -0.8072 -0.4492'
+    mol = gto.M(atom=geom, basis='6-31g', verbose=0)
+    pts = []
+    mf = spinor_hf.KRHF(mol).density_fit()
+    mf.kernel()
+    mc = zmcscf.CASSCF(mf, 8, 4)
+    mc.fcisolver = zfci.FCISolver(mol)
+    mc.fcisolver.nroots = 4
+    mc = mc.state_average_([0.25] * 4)
+    mc.verbose = 0
+    mc.kernel()
+    pts.append(spinor_relaxed.build_pt(mf, mc, mc.mo_coeff, numpy.array(
+        [numpy.asarray(c).ravel() for c in mc.ci]).T, mf.with_df._cderi, weights=[0.25] * 4))
+    cderi = incore.cholesky_eri(mol, auxbasis='weigend')
+    rmf = scf.RHF(mol).density_fit(auxbasis='weigend')
+    rmf.kernel()
+    rmc = mcscf.CASSCF(rmf, 4, 4)
+    rmc.fix_spin_(ss=0)
+    rmc = rmc.state_average_([1 / 3.] * 3)
+    rmc.kernel()
+    pts.append(nr_density.spin_orbital_route(rmc, cderi, ci=list(rmc.ci)).pt())
+    for pt in pts:
+        ctx = density.context(pt)
+        e, vec = numpy.linalg.eigh(pt.heff)
+        rhos = numpy.array([numpy.outer(vec[:, k].conj(), vec[:, k]) for k in range(len(e))])
+        act, g = gradient.ccvv_states(pt, ctx, rhos)
+        act_ref, g_ref = gradient.ccvv_states_reference(pt, ctx, rhos)
+        assert abs(g - g_ref).max() < 1e-10 * max(1.0, abs(g_ref).max()), abs(g - g_ref).max()
+        for (d, _, gg, tr), (d_r, _, gg_r, tr_r) in zip(act, act_ref):
+            assert abs(d - d_r).max() < 1e-10, abs(d - d_r).max()
+            assert abs(gg - gg_r).max() < 1e-10
+
+
+def test_relaxed_rdm1_refuses_degenerate_state():
+    '''A member of a degenerate set of averaged states (the triplet of water SA-4) is not a
+    single-state target.'''
+    from pyscf import gto
+    from socutils.fci import zfci
+    from socutils.mcscf import zmcscf
+    from socutils.scf import spinor_hf
+    from socutils.zmr import spinor_relaxed
+    mol = gto.M(atom='O 0 0 0.1173; H 0 0.7172 -0.4892; H 0 -0.8072 -0.4492',
+                basis='6-31g', verbose=0)
+    mf = spinor_hf.KRHF(mol).density_fit()
+    mf.kernel()
+    mc = zmcscf.CASSCF(mf, 8, 4)
+    mc.fcisolver = zfci.FCISolver(mol)
+    mc.fcisolver.nroots = 4
+    mc = mc.state_average_([0.25] * 4)
+    mc.verbose = 0
+    mc.kernel()
+    with pytest.raises(ValueError, match='degenerate'):
+        spinor_relaxed.relaxed_rdm1(mc, mf, mc.mo_coeff, list(mc.ci), [0.25] * 4, state=1)

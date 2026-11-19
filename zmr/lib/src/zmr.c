@@ -197,6 +197,78 @@ void zmr_w_ccvv_pairs(const double complex *bvc, int64_t ldvc, int64_t naux, int
         }
 }
 
+/* As zmr_w_ccvv_pairs, with also w2[m] = sum |v|^2 / (d[m] + delta)^2 (the multi-state
+ * ccvv terms of the relaxed densities, zmr.uc.gradient.ccvv_states). */
+void zmr_w12_ccvv_pairs(const double complex *bvc, int64_t ldvc, int64_t naux, int64_t nv,
+                      int64_t nc, const double *ev, const double *ec, const double *d,
+                      int64_t nd, int64_t npair, const int64_t *ti, const int64_t *tj,
+                      const double *tw, int mode, double *w, double *w2)
+{
+        memset(w, 0, sizeof(double) * nd);
+        memset(w2, 0, sizeof(double) * nd);
+        int64_t ntask = npair;
+        if (ntask <= 0 || nv < 2 || nd == 0) {
+                return;
+        }
+        int outer = outer_tasks(ntask, mode);
+#pragma omp parallel if(outer)
+        {
+                double complex *bi = malloc(sizeof(double complex) * naux * nv);
+                double complex *bj = malloc(sizeof(double complex) * naux * nv);
+                double complex *m = malloc(sizeof(double complex) * nv * nv);
+                double *loc = calloc(2 * nd, sizeof(double));
+#pragma omp for schedule(dynamic, 1)
+                for (int64_t task = 0; task < ntask; task++) {
+                        int64_t i, j;
+                        double wt = 1.0;
+                        if (ti != NULL) {
+                                i = ti[task];
+                                j = tj[task];
+                                wt = tw[task];
+                        } else {
+                                j = (int64_t)((1.0 + sqrt(1.0 + 8.0 * task)) / 2.0);
+                                while (j * (j - 1) / 2 > task) j--;
+                                while ((j + 1) * j / 2 <= task) j++;
+                                i = task - j * (j - 1) / 2;
+                        }
+                        core_slice(bvc, ldvc, naux, nv, nc, i, bi);
+                        core_slice(bvc, ldvc, naux, nv, nc, j, bj);
+                        product_t(naux, bi, nv, bj, nv, nv, m);
+                        double e0 = -ec[i] - ec[j];
+#pragma omp parallel if(!outer)
+                        {
+                                double *part = outer ? loc : calloc(2 * nd, sizeof(double));
+#pragma omp for schedule(dynamic, 8)
+                                for (int64_t a = 0; a < nv; a++) {
+                                        for (int64_t b = a + 1; b < nv; b++) {
+                                                double complex v = m[a * nv + b] - m[b * nv + a];
+                                                double x = wt * (creal(v) * creal(v)
+                                                                 + cimag(v) * cimag(v));
+                                                double del = ev[a] + ev[b] + e0;
+#pragma omp simd
+                                                for (int64_t k = 0; k < nd; k++) {
+                                                        double r = 1.0 / (d[k] + del);
+                                                        part[k] += x * r;
+                                                        part[nd + k] += x * r * r;
+                                                }
+                                        }
+                                }
+                                if (!outer) {
+#pragma omp critical
+                                        for (int64_t k = 0; k < 2 * nd; k++) loc[k] += part[k];
+                                        free(part);
+                                }
+                        }
+                }
+#pragma omp critical
+                for (int64_t k = 0; k < nd; k++) { w[k] += loc[k]; w2[k] += loc[nd + k]; }
+                free(bi);
+                free(bj);
+                free(m);
+                free(loc);
+        }
+}
+
 /* ccvv energy and unrelaxed density (zmr.uc.density): for the core orbitals j in
  * jlist[0 .. nj-1] (all nc with jlist NULL) and all i != j, with
  * t[ij, ab] = ((ai|bj) - (aj|bi)) / (e_a + e_b - e_i - e_j),

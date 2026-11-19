@@ -154,6 +154,33 @@ def w_ccvv(bvc, ev, ec, d, mode=-1, pairs=None):
     return w
 
 
+def w12_ccvv(bvc, ev, ec, d, pairs=None, mode=-1):
+    '''(W, W2): W[m] = sum_{i<j, a<b} |v|^2 / (d[m] + delta), W2[m] = sum |v|^2 / (d[m] +
+    delta)^2 (v = (ai|bj) - (aj|bi), delta = e_a + e_b - e_i - e_j), over all pairs i < j or
+    the pairs = (i, j, weight) (w_ccvv); None without libzmr.'''
+    z = _lib.zmr()
+    if z is None or not hasattr(z, 'zmr_w12_ccvv_pairs'):
+        return None
+    naux, nv, nc = bvc.shape
+    bvc, ld = _rows(bvc)
+    ev, ec, d = _w_args(ev, ec, d)
+    w = numpy.empty(len(d))
+    w2 = numpy.empty(len(d))
+    if pairs is None:
+        ii, jj = numpy.triu_indices(nc, 1)
+        pairs = (ii, jj, numpy.ones(len(ii)))
+    ti = numpy.ascontiguousarray(pairs[0], dtype=numpy.int64)
+    tj = numpy.ascontiguousarray(pairs[1], dtype=numpy.int64)
+    tw = numpy.ascontiguousarray(pairs[2], dtype=numpy.float64)
+    if not (len(ti) == len(tj) == len(tw)) or numpy.any(ti >= tj):
+        raise ValueError('w12_ccvv: pairs i < j with one weight each')
+    z.zmr_w12_ccvv_pairs(_p(bvc), ctypes.c_int64(ld), ctypes.c_int64(naux), ctypes.c_int64(nv),
+                         ctypes.c_int64(nc), _p(ev), _p(ec), _p(d), ctypes.c_int64(len(d)),
+                         ctypes.c_int64(len(ti)), _p(ti), _p(tj), _p(tw), ctypes.c_int(mode),
+                         _p(w), _p(w2))
+    return w, w2
+
+
 def d_ccvv(bvc, ev, ec, jlist=None, gamma=False):
     '''(E, D_cc, D_vv) of ccvv over the ordered core pairs (i, j), i != j, j in jlist
     (default all): E = -1/4 sum conj(v) t, D_vv = 1/2 sum conj(t[ij, ab]) t[ij, a'b],

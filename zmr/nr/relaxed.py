@@ -94,6 +94,12 @@ def relaxed_rdm1(mc, cderi, state=0, max_memory=4000, return_parts=False, timing
         tim[name] = tim.get(name, 0.0) + time.time() - t0
         t0 = time.time()
     ci = rf._ci_list(mc)
+    if len(ci) > 1:
+        e = rf.state_energies(mc, mc.mo_coeff, ci)
+        others = [j for j in range(len(ci)) if j != state and abs(e[j] - e[state]) < 1e-8]
+        if others:
+            raise ValueError('state %d is degenerate with state(s) %s of the averaged CASSCF: '
+                             'use relaxed_rdm1_levels (the multiplet averaged)' % (state, others))
     route = nr_density.spin_orbital_route(mc, cderi, ci=ci[state])
     pt = route.pt(max_memory)
     lap('spin-orbital NEVPT2 energy')
