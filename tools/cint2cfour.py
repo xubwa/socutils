@@ -11,6 +11,7 @@
 import struct
 from functools import reduce
 import numpy as np
+from socutils.tools.spinor2sph import spinor2sph
 
 def cint2cfour_l(lshell):
     dim = lshell*2+1
@@ -24,13 +25,6 @@ def cint2cfour_l(lshell):
             transMat[lshell+l,-1-2*l] = 1
     return transMat
 
-def spinor2sph(mol, spinor):
-    assert (spinor.shape[0] == mol.nao_2c()), "spinor integral must be of shape (nao_2c, nao_2c)"
-    c = mol.sph2spinor_coeff()
-    c2 = np.vstack(c)
-    ints_sph = np.einsum('ip,pq,qj->ij', c2, spinor, c2.T.conj())
-    return ints_sph
-    
 def write_cfour_integrals(ints, filename):
     with open(filename, 'wb') as f:
         for j in range(ints.shape[1]):
