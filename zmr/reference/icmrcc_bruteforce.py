@@ -66,7 +66,8 @@ class ICMRCC:
         self.psi0 = dets.SparseVector(cas, civec).on(self.strs)
         self.psi0 = self.psi0 / numpy.linalg.norm(self.psi0)
         self.ops = excitation_operators(sp)
-        self.mats = [_matrix([(d, numpy.array([o]), numpy.array([1.0]))], self.strs)
+        # sparse: hundreds of operators over thousands of determinants
+        self.mats = [dets.operator_matrix([(d, numpy.array([o]), numpy.array([1.0]))], self.strs)
                      for d, o in self.ops]
         v = numpy.stack([m @ self.psi0 for m in self.mats], axis=1)
         s, u = numpy.linalg.eigh(v.conj().T @ v)
@@ -82,11 +83,11 @@ class ICMRCC:
 
     def t_matrix(self, c):
         amps = self.y @ c
-        out = numpy.zeros_like(self.h)
+        out = None
         for a, m in zip(amps, self.mats):
             if a != 0:
-                out += a * m
-        return out
+                out = a * m if out is None else out + a * m
+        return numpy.zeros_like(self.h) if out is None else out.toarray()
 
     @staticmethod
     def hbar(h, t, m=None):
@@ -159,11 +160,14 @@ class ICMRCC:
                     e2_imag=abs(e2.imag), e3_imag=abs(e3.imag), c1=c1, c2=c2)
 
 
-def dyall_split(eris, nelec, civec):
-    '''(eris in quasi-canonical orbitals of the reference density, H_D as an
-    operator) for orders(); the CAS vector is unchanged (active orbitals are
-    not rotated).'''
+def dyall_split(eris, nelec, civecs):
+    '''(eris in quasi-canonical orbitals of the density of civecs, equally
+    averaged over the columns of a 2-d civecs, H_D as an operator) for
+    orders(); the CAS vectors are unchanged (active orbitals are not
+    rotated).  One H_D for several states keeps their orders comparable.'''
     act = ActiveSpace.from_eris(eris)
-    civec = numpy.asarray(civec, dtype=numpy.complex128)
-    qc = fock.quasi_canonicalize(eris, act.averaged_rdm1(civec[:, None], nelec, numpy.ones(1)))
+    civecs = numpy.asarray(civecs, dtype=numpy.complex128)
+    civecs = civecs[:, None] if civecs.ndim == 1 else civecs
+    n = civecs.shape[1]
+    qc = fock.quasi_canonicalize(eris, act.averaged_rdm1(civecs, nelec, numpy.full(n, 1.0 / n)))
     return qc.eris, dyall_operator(qc.eris, qc.eps_core, qc.eps_virt)
